@@ -15,6 +15,27 @@ following batch finishes first it simply waits in its slot: a GET keeps
 returning/blocking on the current batch until the training side confirms it
 and the cursor advances.
 
+Fetch/confirm overlap
+---------------------
+The cursor is mirrored from SQLite into memory for every confirmation
+result, including ``duplicate``/``gap`` (whose reply already reports the
+committed cursor), and it is updated under the session lock *before* the
+confirm response is produced. A fetch captures ``(next_batch, future)``
+under that lock, waits on the future **without** holding the lock (so a
+confirm for the same session is never blocked by a slow crop), and re-checks
+the cursor after the build completes:
+
+* cursor unchanged -> return the batch together with the captured
+  ``next_batch`` (images, ``batch_idx`` and ``next_batch`` all from the
+  same generation);
+* cursor advanced -> the answer would mix the old batch with new progress,
+  so the fetch loops and serves the new first-unconfirmed batch (or 409 if
+  that confirmation finished the stream).
+
+A confirm that lands while a fetch is in flight is therefore linearized
+either before it (old batch, old cursor) or before the fetch's answer
+(new batch, new cursor); never a mix.
+
 Restart
 -------
 Prepared bytes live only in memory. On startup every persisted session is
@@ -72,6 +93,32 @@ class _SessionState:
     slots: dict[int, Future] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class Delivery:
+    """One successful fetch: batch payload plus its generation's cursor.
+
+    ``batch_idx``, ``next_batch`` and the items all belong to the same
+    snapshot; a concurrent confirmation can never advance ``next_batch``
+    past the batch that is actually being returned.
+    """
+
+    result: BatchResult
+    next_batch: int
+    total: int
+
+    @property
+    def batch_idx(self) -> int:
+        return self.result.batch_idx
+
+    @property
+    def items(self):
+        return self.result.items
+
+    @property
+    def sha256(self) -> str:
+        return self.result.sha256
+
+
 class PrefetchManager:
     def __init__(self, store: Store, image_dir, build_delay: float = 0.0):
         self._store = store
@@ -121,7 +168,7 @@ class PrefetchManager:
         with self._table_lock:
             state = self._sessions.get(session_id)
             if state is not None:
-                return state.meta, False
+                return self._snapshot(state), False
             total = total_batches(self._image_dir, batch_size)
             created = self._store.create_session(
                 session_id, seed, batch_size, manifest, total
@@ -138,15 +185,37 @@ class PrefetchManager:
             state = _SessionState(meta=meta)
             self._sessions[session_id] = state
             self._ensure_prefetch(state)
-            return meta, created
+            return self._snapshot(state), created
 
     def get_meta(self, session_id: str) -> SessionMeta | None:
         state = self._sessions.get(session_id)
-        return state.meta if state else None
+        if state is None:
+            return None
+        with state.lock:
+            return self._snapshot(state)
 
     def list_sessions(self) -> list[SessionMeta]:
         with self._table_lock:
-            return [s.meta for s in self._sessions.values()]
+            states = list(self._sessions.values())
+        return [self._snapshot(state) for state in states]
+
+    @staticmethod
+    def _snapshot(state: _SessionState) -> SessionMeta:
+        """Copy of the meta fields that mutate at runtime (call under lock).
+
+        ``next_batch`` is only written while holding ``state.lock``, so a
+        snapshot pairs the cursor with the rest of the session parameters
+        without a torn read.
+        """
+        meta = state.meta
+        return SessionMeta(
+            session_id=meta.session_id,
+            seed=meta.seed,
+            batch_size=meta.batch_size,
+            manifest=meta.manifest,
+            total=meta.total,
+            next_batch=meta.next_batch,
+        )
 
     # ------------------------------------------------------------- batch logic
 
@@ -166,23 +235,40 @@ class PrefetchManager:
     def _ensure_prefetch(self, state: _SessionState) -> None:
         """Guarantee valid futures for next_batch..next_batch+PREFETCH_AHEAD."""
         with state.lock:
-            meta = state.meta
-            want = range(meta.next_batch, min(meta.total, meta.next_batch + 1 + PREFETCH_AHEAD))
-            for idx in want:
-                future = state.slots.get(idx)
-                # A failed build (e.g. corrupt file) is retried: drop the
-                # dead future and resubmit the same deterministic batch.
-                if future is not None and future.done() and future.exception() is not None:
-                    del state.slots[idx]
-                    future = None
-                if future is None:
-                    self._submit(state, idx)
-            # Slots behind the cursor are no longer deliverable.
-            for stale in [i for i in state.slots if i < meta.next_batch]:
-                state.slots.pop(stale, None)
+            self._ensure_prefetch_locked(state)
 
-    def get_next_batch(self, session_id: str) -> BatchResult:
+    def _ensure_prefetch_locked(self, state: _SessionState) -> None:
+        """Body of :meth:`_ensure_prefetch`; caller must hold ``state.lock``."""
+        meta = state.meta
+        want = range(meta.next_batch, min(meta.total, meta.next_batch + 1 + PREFETCH_AHEAD))
+        for idx in want:
+            future = state.slots.get(idx)
+            # A failed build (e.g. corrupt file) is retried: drop the
+            # dead future and resubmit the same deterministic batch.
+            if future is not None and future.done() and future.exception() is not None:
+                del state.slots[idx]
+                future = None
+            if future is None:
+                self._submit(state, idx)
+        # Slots behind the cursor are no longer deliverable.
+        for stale in [i for i in state.slots if i < meta.next_batch]:
+            state.slots.pop(stale, None)
+
+    def get_next_batch(self, session_id: str) -> Delivery:
         """Block until the current (next unconfirmed) batch is ready.
+
+        Returns a :class:`Delivery` whose ``batch_idx``, ``next_batch`` and
+        items come from one cursor snapshot.
+
+        A confirmation may land while this fetch is waiting. That is safe:
+        the cursor and the future are captured together under the session
+        lock; if the build finishes *after* a confirmation advanced the
+        cursor, delivering the old batch would pair old images with the new
+        ``next_batch``, so the fetch starts over on the new first-unconfirmed
+        batch. If the confirmation finished the whole stream, StopIteration
+        is raised (HTTP 409). A fetch that captured its cursor before the
+        confirm still returns the full old batch with the old ``next_batch``
+        — that is the allowed "answered as of before the confirm" case.
 
         Raises KeyError for an unknown session and BadImageError when the
         batch contains undecodable images; the cursor is not advanced and
@@ -191,27 +277,55 @@ class PrefetchManager:
         state = self._sessions.get(session_id)
         if state is None:
             raise KeyError(session_id)
-        meta = state.meta
-        with state.lock:
-            if meta.next_batch >= meta.total:
-                raise StopIteration(session_id)
-        self._ensure_prefetch(state)
-        with state.lock:
-            future = state.slots[meta.next_batch]
-        # Block outside the session lock so confirms can proceed.
-        result = future.result()  # re-raises BadImageError etc.
-        self._ensure_prefetch(state)  # resubmit any failed prefetch slot
-        return result
+        while True:
+            with state.lock:
+                meta = state.meta
+                if meta.next_batch >= meta.total:
+                    raise StopIteration(session_id)
+                wanted = meta.next_batch
+                total = meta.total
+                # A slot may be missing after a restart/cleanup; resubmit
+                # under the same lock rather than race another fetch.
+                self._ensure_prefetch_locked(state)
+                future = state.slots[wanted]
+            # Block outside the session lock so a confirm for this session
+            # is never held up by a slow crop/build.
+            result = future.result()  # re-raises BadImageError etc.
+            with state.lock:
+                if state.meta.next_batch == wanted:
+                    # Generation is unchanged: same batch, same cursor.
+                    return Delivery(result=result, next_batch=wanted, total=total)
+                # A confirmation advanced the cursor while we waited (and
+                # possibly removed our slot). Fall through and serve the new
+                # current batch, or raise StopIteration if fully confirmed.
+            self._ensure_prefetch(state)  # resubmit failed/missing slots
 
     def confirm(self, session_id: str, batch_idx: int) -> tuple[str, int]:
+        """Confirm a batch; report the committed cursor.
+
+        The result comes straight from the SQLite transaction, and the
+        in-memory cursor is mirrored for every status — not only ``ok``. A
+        retry that arrives after a first confirm committed therefore
+        answers ``duplicate`` with the *advanced* cursor, and the mirrored
+        cursor is already advanced when that response is produced. A new
+        fetch issued after it observes ``next_batch`` accordingly.
+
+        The mirror is updated before any prefetch work happens, so the
+        reported cursor and the delivery gate never disagree.
+        """
         state = self._sessions.get(session_id)
         if state is None:
             return "unknown", -1
         status, new_next = self._store.confirm_batch(session_id, batch_idx)
-        if status == "ok":
-            with state.lock:
-                state.meta.next_batch = new_next
-            self._ensure_prefetch(state)
+        with state.lock:
+            if status != "unknown" and new_next >= 0:
+                # Mirror the committed cursor. Confirmations may land in a
+                # different order than their DB commits (the store lock is
+                # released before the mirror is taken), so only ever move
+                # the cursor forward.
+                if new_next > state.meta.next_batch:
+                    state.meta.next_batch = new_next
+                self._ensure_prefetch_locked(state)
         return status, new_next
 
     def debug_slots(self, session_id: str) -> dict | None:

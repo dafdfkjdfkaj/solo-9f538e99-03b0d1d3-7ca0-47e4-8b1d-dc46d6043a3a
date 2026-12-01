@@ -7,9 +7,14 @@ Endpoints (interactive docs at GET /docs):
   GET  /sessions/{id}            session detail
   GET  /sessions/{id}/batches/next
                                  fetch the next unconfirmed batch (blocks
-                                 until prepared; later batches wait behind it)
+                                 until prepared; later batches wait behind
+                                 it; safe to overlap with confirm — a reply
+                                 never mixes an old batch with a newer
+                                 cursor)
   POST /sessions/{id}/confirm    confirm a batch after the checkpoint is
-                                 written (duplicates never skip a batch)
+                                 written (duplicates never skip a batch;
+                                 the reply's next_batch is authoritative
+                                 for fetches issued after it)
   GET  /sessions/{id}/debug      inspect worker/prefetch state
   GET  /health                   liveness probe
 """
@@ -103,7 +108,9 @@ app = FastAPI(
     description=(
         "Deterministic, checkpoint-aware batch delivery. Submit a seed and "
         "batch size, fetch shuffled/random-cropped batches, and confirm each "
-        "batch after writing the checkpoint. Progress survives restarts."
+        "batch after writing the checkpoint. Progress survives restarts. "
+        "Fetches may overlap confirms: a batch reply's batch_idx, images and "
+        "next_batch always come from one cursor snapshot."
     ),
     lifespan=lifespan,
 )
@@ -173,8 +180,11 @@ def next_batch(session_id: str) -> BatchOut:
     mgr = _mgr()
     if mgr.get_meta(session_id) is None:
         raise HTTPException(404, f"unknown session: {session_id}")
+    meta = mgr.get_meta(session_id)
+    if meta is None:
+        raise HTTPException(404, f"unknown session: {session_id}")
     try:
-        result = mgr.get_next_batch(session_id)
+        delivery = mgr.get_next_batch(session_id)
     except StopIteration:
         raise HTTPException(409, "all batches confirmed")
     except BadImageError as exc:
@@ -188,9 +198,12 @@ def next_batch(session_id: str) -> BatchOut:
                 "session_id": session_id,
             },
         )
-    meta = mgr.get_meta(session_id)
     import base64
 
+    # batch_idx, next_batch, total and items are one snapshot captured by
+    # the manager: a concurrent confirmation can never make next_batch
+    # disagree with the images being returned.
+    result = delivery.result
     items = [
         BatchItemOut(
             filename=item.filename,
@@ -208,8 +221,8 @@ def next_batch(session_id: str) -> BatchOut:
     return BatchOut(
         session_id=session_id,
         batch_idx=result.batch_idx,
-        next_batch=meta.next_batch,
-        total_batches=meta.total,
+        next_batch=delivery.next_batch,
+        total_batches=delivery.total,
         items=items,
         batch_sha256=result.sha256,
     )

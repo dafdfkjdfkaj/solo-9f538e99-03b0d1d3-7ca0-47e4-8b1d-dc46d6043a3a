@@ -11,7 +11,11 @@ Scenarios exercised (the acceptance points from the spec):
      index with byte-identical images and crop boxes.
   5. Corrupt image: HTTP 422 with the offending filename, no cursor advance,
      and the same batch succeeds after the file is repaired.
-  6. /docs is served.
+  6. Fetch/confirm overlap: a GET immediately after a 409 duplicate serves
+     the cursor that reply reported; a GET overlapping its confirm returns
+     either the complete batch with a matching cursor or 409, never 500;
+     after the last confirmation a new GET is always 409.
+  7. /docs is served.
 
 The script provisions its own temp directories and starts/stops uvicorn
 itself, so it can also run against the container image by pointing
@@ -31,6 +35,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 
@@ -237,6 +242,78 @@ def main() -> None:
             idx += 1
         check(httpx.get(f"{base}/sessions/{bsid}/batches/next").status_code == 409,
               f"all {total_b} batches confirmed -> 409")
+
+        print("[9] fetch/confirm overlap: duplicate reply drives the next GET")
+        ov = httpx.post(
+            f"{base}/sessions", json={"seed": 21, "batch_size": 2}
+        ).json()
+        osid = ov["session_id"]
+        ob0 = httpx.get(f"{base}/sessions/{osid}/batches/next").json()
+        check(ob0["batch_idx"] == 0 and ob0["next_batch"] == 0
+              and len(ob0["items"]) == 2,
+              "overlap session: batch 0 with next_batch 0")
+        cr = httpx.post(f"{base}/sessions/{osid}/confirm", json={"batch_idx": 0})
+        check(cr.status_code == 200 and cr.json()["next_batch"] == 1,
+              "confirm batch 0 -> cursor 1")
+        dr = httpx.post(f"{base}/sessions/{osid}/confirm", json={"batch_idx": 0})
+        check(dr.status_code == 409 and dr.json()["status"] == "duplicate",
+              "repeat confirm -> 409 duplicate")
+        reported = dr.json()["next_batch"]
+        ob1 = httpx.get(f"{base}/sessions/{osid}/batches/next").json()
+        check(ob1["batch_idx"] == reported and ob1["next_batch"] == reported,
+              f"GET right after duplicate serves reported cursor {reported} "
+              f"(got batch_idx={ob1['batch_idx']})")
+        check(len(ob1["items"]) == 2, "batch payload and cursor are one generation")
+
+        print("[10] last-batch GET overlapping its confirm; then 409")
+        last_idx = ov["total_batches"] - 1
+        for idx in range(1, last_idx):
+            rr = httpx.get(f"{base}/sessions/{osid}/batches/next").json()
+            check(rr["batch_idx"] == idx, f"ordered fetch batch {idx}")
+            httpx.post(f"{base}/sessions/{osid}/confirm", json={"batch_idx": idx})
+
+        # Fire the GET of the last batch concurrently with its confirm; the
+        # service must answer with the complete last batch or 409, never 500.
+        statuses = []
+        bodies = []
+
+        def _get_last():
+            r = httpx.get(f"{base}/sessions/{osid}/batches/next", timeout=10)
+            statuses.append(r.status_code)
+            bodies.append(r.json() if r.headers.get("content-type", "").startswith(
+                "application/json") else {})
+
+        def _confirm_last():
+            httpx.post(f"{base}/sessions/{osid}/confirm",
+                       json={"batch_idx": last_idx}, timeout=10)
+
+        import threading
+
+        gt = threading.Thread(target=_get_last)
+        ct = threading.Thread(target=_confirm_last)
+        gt.start(); ct.start(); gt.join(); ct.join()
+        check(statuses and statuses[0] in (200, 409),
+              f"overlapped last GET status is 200 or 409 (got {statuses})")
+        if statuses[0] == 200:
+            body = bodies[0]
+            # broken.jpg was added in step 7, so recount the sample set.
+            n_images = sum(
+                1 for p in image_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in
+                {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff"}
+            )
+            expected_items = min(2, n_images - last_idx * 2)
+            check(body["batch_idx"] == last_idx, "200 body is the last batch")
+            check(len(body["items"]) == expected_items,
+                  f"200 body is the complete last batch ({len(body['items'])} items)")
+            check(body["next_batch"] == last_idx,
+                  "200 body pairs the last batch with the pre-confirm cursor")
+        check(httpx.get(f"{base}/sessions/{osid}/batches/next", timeout=10).status_code
+              == 409,
+              "new GET after the final confirm is 409")
+
+        print("[11] /docs is served")
+        check(httpx.get(f"{base}/docs").status_code == 200, "/docs is served")
     finally:
         log2 = stop(proc)
 
