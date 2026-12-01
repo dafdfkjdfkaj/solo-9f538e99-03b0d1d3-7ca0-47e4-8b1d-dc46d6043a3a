@@ -1,0 +1,19 @@
+services:
+  batch-loader:
+    build: .
+    image: batch-loader:1.0.0
+    container_name: batch-loader
+    ports:
+      - "8000:8000"
+    volumes:
+      # Fixed sample images (read-only) and the durable SQLite database.
+      # Separate mount points avoid nested-mount shadowing.
+      - ./samples:/data/samples:ro
+      - batch-db:/data/db
+    environment:
+      IMAGE_DIR: /data/samples
+      DB_PATH: /data/db/progress.db
+    restart: unless-stopped
+
+volumes:
+  batch-db:
